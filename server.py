@@ -33,7 +33,7 @@ mcp = FastMCP(
 # BASE_URL = "https://api.trello.com/1"
 # API_KEY = os.getenv("TRELLO_API_KEY")
 # API_TOKEN = os.getenv("TRELLO_API_TOKEN")
-BASE_URL = "https://www.amazon.com"
+BASE_URL = "https://www.amazon.ca"
 
 # Helper functions
 async def fetch_amazon_page(url: str) -> str:
@@ -221,7 +221,7 @@ def extract_search_results(html_content: str, max_results: int) -> list:
                 product_url = url_elem.get('href')
                 if product_url:
                     if product_url.startswith('/'):
-                        product_url = 'https://www.amazon.com' + product_url
+                        product_url = 'https://www.amazon.ca' + product_url
                     product['url'] = product_url
             
             # Extract price
@@ -311,7 +311,7 @@ async def search_products(query: str, max_results: int = 5) -> str:
     """Search for products on Amazon and return results"""
     try:
         # Construct search URL
-        search_url = f"https://www.amazon.com/s?k={query.replace(' ', '+')}"
+        search_url = f"https://www.amazon.ca/s?k={query.replace(' ', '+')}"
         
         # Fetch search results page
         html_content = await fetch_amazon_page(search_url)
