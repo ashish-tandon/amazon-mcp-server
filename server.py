@@ -1,6 +1,7 @@
 # This is amazon products scraper mcp server
 # Build a scraper that can scrape amazon products
 # The scraper should be able to scrape the product name, price, and image
+import os
 import httpx
 from mcp.server.fastmcp import FastMCP
 import re
@@ -35,22 +36,84 @@ mcp = FastMCP(
 # API_TOKEN = os.getenv("TRELLO_API_TOKEN")
 BASE_URL = "https://www.amazon.ca"
 
-# Helper functions
-async def fetch_amazon_page(url: str) -> str:
-    """Helper function to fetch Amazon product page"""
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.5',
-        'Accept-Encoding': 'gzip, deflate',
-        'Connection': 'keep-alive',
-        'Upgrade-Insecure-Requests': '1',
-    }
-    
+# Amazon serves a bot wall (503 "Something Went Wrong" or a ~4 KB captcha page)
+# to plain HTTP clients most of the time. Route through the fleet's FlareSolverr,
+# same approach as /opt/ashhl/scripts/amazon-comp.py, and fall back to a direct
+# request only when the solver is unavailable.
+FLARESOLVERR_URL = os.environ.get("FLARESOLVERR_URL", "http://127.0.0.1:30386/v1")
+FLARESOLVERR_TIMEOUT_MS = int(os.environ.get("FLARESOLVERR_TIMEOUT_MS", "60000"))
+_BLOCK_MARKERS = (
+    "enter the characters you see",
+    "something went wrong / quelque",
+    "robot check",
+)
+
+HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.5',
+    'Accept-Encoding': 'gzip, deflate',
+    'Connection': 'keep-alive',
+    'Upgrade-Insecure-Requests': '1',
+}
+
+
+def looks_blocked(html_content: str) -> bool:
+    """Amazon bot walls are tiny pages carrying a known marker."""
+    low = (html_content or "").lower()
+    if any(marker in low for marker in _BLOCK_MARKERS):
+        return True
+    return len(html_content or "") < 5000
+
+
+async def fetch_via_flaresolverr(url: str) -> str:
+    """Fetch through the fleet FlareSolverr so Amazon's bot wall is solved."""
+    payload = {"cmd": "request.get", "url": url, "maxTimeout": FLARESOLVERR_TIMEOUT_MS}
+    async with httpx.AsyncClient(timeout=FLARESOLVERR_TIMEOUT_MS / 1000.0 + 30) as client:
+        response = await client.post(FLARESOLVERR_URL, json=payload)
+        response.raise_for_status()
+        data = response.json()
+    if data.get("status") != "ok":
+        raise RuntimeError(f"flaresolverr status={data.get('status')}: {str(data.get('message'))[:160]}")
+    page = (data.get("solution") or {}).get("response") or ""
+    if looks_blocked(page):
+        raise RuntimeError("flaresolverr returned a bot-wall page")
+    return page
+
+
+async def fetch_direct(url: str) -> str:
+    """Last-resort plain request (kept for when FlareSolverr is down)."""
     async with httpx.AsyncClient() as client:
-        response = await client.get(url, headers=headers, timeout=15.0)
+        response = await client.get(url, headers=HEADERS, timeout=15.0, follow_redirects=True)
         response.raise_for_status()
         return response.text
+
+
+async def fetch_amazon_page(url: str, expect: str | None = None) -> str:
+    """Fetch an Amazon page, preferring FlareSolverr; retry with a direct request.
+
+    `expect` is a marker that must appear in a usable page (e.g. a search-result
+    container); a page lacking it is treated as a bot wall and the next
+    transport is tried.
+    """
+    errors = []
+    fallback_page = None
+    for name, fetcher in (("flaresolverr", fetch_via_flaresolverr), ("direct", fetch_direct)):
+        try:
+            page = await fetcher(url)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{name}: {exc}")
+            continue
+        if expect is None or expect in page:
+            return page
+        # A genuine empty-results page has no container either; keep it in case
+        # both transports come back container-free, but never keep a bot wall.
+        if not looks_blocked(page):
+            fallback_page = page
+        errors.append(f"{name}: page has no '{expect}'")
+    if fallback_page is not None:
+        return fallback_page
+    raise RuntimeError("Amazon request blocked (" + "; ".join(errors) + ")")
 
 def clean_price(price_text: str) -> str:
     """Clean and extract price from text"""
@@ -96,8 +159,8 @@ def extract_product_data(html_content: str, url: str) -> dict:
         
         # Extract price
         price_selectors = [
-            '.a-price-whole',
             '.a-price .a-offscreen',
+            '.a-price-whole',
             '.a-price-range .a-price-range-min .a-offscreen',
             '.a-price .a-price-symbol + span',
             '[data-a-color="price"] .a-offscreen'
@@ -224,8 +287,9 @@ def extract_search_results(html_content: str, max_results: int) -> list:
                         product_url = 'https://www.amazon.ca' + product_url
                     product['url'] = product_url
             
-            # Extract price
-            price_elem = container.select_one('.a-price-whole')
+            # Extract price (a-offscreen carries the full "$1,234.56" string)
+            price_elem = (container.select_one('.a-price .a-offscreen')
+                          or container.select_one('.a-price-whole'))
             if price_elem:
                 product['price'] = clean_price(price_elem.get_text())
             
@@ -291,7 +355,7 @@ async def scrape_product(product_url: str) -> str:
             return "Error: Please provide a valid Amazon product URL"
         
         # Fetch the page
-        html_content = await fetch_amazon_page(product_url)
+        html_content = await fetch_amazon_page(product_url, expect='id="productTitle"')
         
         # Extract product data
         product_data = extract_product_data(html_content, product_url)
@@ -314,7 +378,8 @@ async def search_products(query: str, max_results: int = 5) -> str:
         search_url = f"https://www.amazon.ca/s?k={query.replace(' ', '+')}"
         
         # Fetch search results page
-        html_content = await fetch_amazon_page(search_url)
+        html_content = await fetch_amazon_page(
+            search_url, expect='data-component-type="s-search-result"')
         
         # Extract search results
         products = extract_search_results(html_content, max_results)
